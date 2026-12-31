@@ -19,6 +19,8 @@ import bpy # type: ignore
 import numpy as np
 from mathutils import Matrix, Vector # type: ignore
 
+from . import foliage, simplify
+
 # ===========================================================================
 # Constants
 # ===========================================================================
@@ -2189,6 +2191,91 @@ def _build_cpu_marching_cubes_mesh(
 # ===========================================================================
 
 
+def _payload_from_arrays(
+    verts: np.ndarray, tris: np.ndarray, color: tuple, *, include_normals: bool,
+) -> dict:
+    """Package a world-space triangle mesh as a PRX payload."""
+    rgb = list(color[:VECTOR_LEN])
+    corners = tris.ravel()
+    mesh_section: dict = {
+        "pos": verts[corners].tolist(),
+        "col": [rgb] * len(corners),
+    }
+    if include_normals:
+        mesh_section["nrm"] = simplify.smooth_normals(verts, tris)[corners].tolist()
+        _convert_normals_to_prx(mesh_section["nrm"])
+    line_positions = verts[simplify.edges(tris).ravel()].tolist()
+    payload = {
+        "objects": [],
+        "data": {
+            "mesh": mesh_section,
+            "line": {"pos": line_positions, "col": [rgb] * len(line_positions)},
+            "points": {"pos": [], "col": []},
+            "text": {"pos": [], "col": [], "str": []},
+        },
+    }
+    _apply_transform_to_payload(payload, _BLENDER_TO_PRX)
+    return payload
+
+
+def _payload_match(payload: dict | None, reference: simplify.OutlineReference) -> float:
+    """Score a finished payload against the original outline."""
+    positions = payload["data"]["mesh"].get("pos") if payload else None
+    if not positions:
+        return 0.0
+    to_blender = np.array(_PRX_TO_BLENDER, dtype=np.float64)[:3, :3]
+    verts = np.asarray(positions, dtype=np.float64) @ to_blender.T
+    return reference.match(verts, np.arange(len(verts)).reshape(-1, 3))
+
+
+def _generate_from_visible(
+    objects: list, context: object, *, include_normals: bool, **voxel_options: float,
+) -> dict | None:
+    """Build a payload from everything *objects* show in the viewport.
+
+    Foliage is rebuilt from leaf cards, everything else by simplifying the
+    model's own surface. When that loses too much of the outline, the voxel
+    reconstruction is tried as well and the closer of the two is used.
+
+    Args:
+        objects: Objects that make up the model.
+        context: Blender context override, or ``None``.
+        include_normals: Whether to include per-vertex normals.
+        **voxel_options: Settings for the voxel reconstruction.
+
+    Returns:
+        A PRX payload, or ``None`` if the objects show no surface.
+    """
+    geometry = simplify.collect_visible_geometry(objects, context)
+    if geometry is None:
+        return None
+    reference = simplify.OutlineReference(*geometry)
+    color = _resolve_object_color(objects[0])
+    plant = foliage.simplify_foliage(*geometry, reference)
+    if plant is not None:
+        return _payload_from_arrays(*plant, color, include_normals=include_normals)
+    verts, tris, match = simplify.simplify(*geometry, reference)
+
+    voxel = None
+    if match < simplify.GOOD_MATCH:
+        combined = simplify.new_mesh_object(*geometry, name="_proxor_combined_obj")
+        try:
+            voxel = _generate_proxor_multi_from_sources(
+                [combined],
+                [(combined, None)],
+                (context or bpy.context).evaluated_depsgraph_get(),
+                include_normals=include_normals,
+                **voxel_options,
+            )
+        finally:
+            simplify.remove_mesh_object(combined)
+        if _payload_match(voxel, reference) > match:
+            return voxel
+    if not len(tris):
+        return voxel
+    return _payload_from_arrays(verts, tris, color, include_normals=include_normals)
+
+
 def generate_proxor(
     obj,
     *,
@@ -2202,10 +2289,9 @@ def generate_proxor(
 ) -> Optional[dict]:
     """Generate a PRX payload dict from a Blender object.
 
-    Point count is derived automatically from the source vertex count
-    divided by ``POINT_DIVISOR`` (capped at ``MAX_POINT_COUNT``).
-
-    A marching-cubes mesh is reconstructed from the sampled point cloud.
+    The visible surface is simplified to a low-poly mesh; see
+    :func:`_generate_from_visible`. The voxel arguments only apply when the
+    marching-cubes reconstruction is used instead.
 
     Args:
         obj: The Blender mesh object to sample.
@@ -2225,151 +2311,18 @@ def generate_proxor(
     if obj is None:
         return None
 
-    ctx = context or bpy.context
-    try:
-        depsgraph = ctx.evaluated_depsgraph_get()
-    except Exception:  # noqa: BLE001
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-
-    sources = collect_sources(obj, include_children=include_children)
-    if not sources:
-        return None
-
-    # Multi-mesh fast path: join all sources into one world-space mesh so
-    # stats / BVH / sampling each touch each vertex exactly once. Cleaned
-    # up unconditionally below.
-    sources, _combined_cleanup = _combine_sources_if_beneficial(sources, depsgraph)
-    try:
-        # Collect all mesh stats in a single pass (avoid redundant evaluations)
-        mesh_stats = _collect_mesh_stats_cached(sources, depsgraph)
-        total_verts = mesh_stats["total_verts"]
-        source_tri_count = mesh_stats["total_tris"]
-        per_source_areas = mesh_stats["per_source_areas"]
-
-        # Derive point count with extreme poly LOD
-        if total_verts >= EXTREME_POLY_VERT_THRESHOLD:
-            # Aggressive LOD for meshes with 5M+ vertices
-            point_count = min(
-                max(total_verts // EXTREME_POLY_DIVISOR, MIN_POINT_COUNT),
-                MAX_POINT_COUNT,
-            )
-        else:
-            point_count = min(
-                max(total_verts // POINT_DIVISOR, MIN_POINT_COUNT), MAX_POINT_COUNT
-            )
-
-        # Allocate samples across sources by relative surface area (use cached areas)
-        allocations = _allocate_samples_by_area(
-            sources, point_count, depsgraph, cached_areas=per_source_areas
-        )
-
-        # Build BVH tree up front so we can (a) drop interior-facing samples
-        # before they poison the MC density field and (b) reuse it later for
-        # surface reprojection.
-        bvh_tree = _build_source_bvh(sources, depsgraph)
-
-        aggregated_points: list[list[float]] = []
-        aggregated_normals: list[list[float]] = []
-        aggregated_colors: list[list[float]] = []
-
-        for (source_obj, transform), requested in zip(sources, allocations):
-            if requested <= 0:
-                continue
-            samples, normals, sampled_colors = _sample_uniform_surface_points(
-                source_obj,
-                requested,
-                depsgraph=depsgraph,
-                include_normals=include_normals,
-                include_colors=True,
-            )
-            if not samples:
-                continue
-            transformed_points, transformed_normals = _transform_point_list(
-                samples, normals, transform
-            )
-            aggregated_points.extend(transformed_points)
-            aggregated_normals.extend(transformed_normals)
-            aggregated_colors.extend(sampled_colors)
-
-        if not aggregated_points:
-            return None
-
-        # Drop interior / back-facing samples so MC doesn't carve holes through
-        # the outer skin where cavity shells are sparsely sampled.
-        if _EXTERIOR_ONLY_DEFAULT and bvh_tree is not None and aggregated_normals:
-            aggregated_points, aggregated_normals, aggregated_colors = (
-                _filter_exterior_points(
-                    aggregated_points,
-                    aggregated_normals,
-                    aggregated_colors,
-                    bvh_tree,
-                )
-            )
-            if not aggregated_points:
-                return None
-
-        color = _resolve_object_color(obj)
-        point_colors = aggregated_colors if aggregated_colors else None
-        colors = _build_payload_point_colors(
-            len(aggregated_points), point_colors, color
-        )
-        raw_normals = aggregated_normals if include_normals else None
-        point_normals = _build_payload_point_normals(
-            len(aggregated_points), raw_normals
-        )
-
-        points_section: dict = {"pos": aggregated_points, "col": colors}
-        if point_normals:
-            points_section["nrm"] = point_normals
-
-        # source_tri_count is already available from mesh_stats (cached collection pass)
-
-        # Marching cubes mesh reconstruction from the sampled point cloud
-        mesh_section = _build_cpu_marching_cubes_mesh(
-            aggregated_points,
-            color,
-            voxel_scale,
-            bvh_tree,
-            reproject_factor,
-            smooth_iterations,
-            decimation_ratio,
-            point_colors=aggregated_colors if aggregated_colors else None,
-            point_normals=aggregated_normals if aggregated_normals else None,
-        )
-
-        # If generated mesh has more triangles than the source, use source directly
-        generated_tri_count = len(mesh_section.get("pos", [])) // 3
-        if source_tri_count > 0 and generated_tri_count >= source_tri_count:
-            return generate_proxor_direct(
-                obj,
-                include_children=include_children,
-                include_normals=include_normals,
-                context=context,
-            )
-
-        _convert_normals_to_prx(mesh_section.get("nrm"))
-
-        # Extract wireframe lines from mesh reconstruction
-        wire_pos = mesh_section.pop("wire_pos", [])
-        wire_col = mesh_section.pop("wire_col", [])
-        line_section = {"pos": wire_pos, "col": wire_col}
-
-        payload = {
-            "objects": [],
-            "data": {
-                "mesh": mesh_section,
-                "line": line_section,
-                "points": points_section,
-                "text": {"pos": [], "col": [], "str": []},
-            },
-        }
-        # Geometry was sampled directly in absolute world space (each source
-        # used its full matrix_world). Only the Blender->PRX axis conversion
-        # remains to be applied.
-        _apply_transform_to_payload(payload, _BLENDER_TO_PRX)
-        return payload
-    finally:
-        _combined_cleanup()
+    family = [obj]
+    if include_children:
+        family.extend(_iter_mesh_descendants(obj))
+    return generate_proxor_multi(
+        family,
+        include_normals=include_normals,
+        voxel_scale=voxel_scale,
+        reproject_factor=reproject_factor,
+        smooth_iterations=smooth_iterations,
+        decimation_ratio=decimation_ratio,
+        context=context,
+    )
 
 
 def generate_proxor_multi(
@@ -2386,8 +2339,9 @@ def generate_proxor_multi(
 
     Collects mesh sources from all provided objects (without recursing
     into children, since the full object list is already provided),
-    then runs the same sampling and reconstruction pipeline as
-    ``generate_proxor``.
+    then runs the same pipeline as ``generate_proxor``. Curves, text and
+    collection-instance empties are used too when they are in the list
+    (see ``simplify.GEOMETRY_TYPES``).
 
     Args:
         objects: List of Blender objects to include.
@@ -2401,8 +2355,21 @@ def generate_proxor_multi(
     Returns:
         A full PRX payload dict or ``None`` if no mesh data found.
     """
+    objects = [obj for obj in objects if obj is not None]
     if not objects:
         return None
+
+    payload = _generate_from_visible(
+        objects,
+        context,
+        include_normals=include_normals,
+        voxel_scale=voxel_scale,
+        reproject_factor=reproject_factor,
+        smooth_iterations=smooth_iterations,
+        decimation_ratio=decimation_ratio,
+    )
+    if payload is not None:
+        return payload
 
     ctx = context or bpy.context
     try:

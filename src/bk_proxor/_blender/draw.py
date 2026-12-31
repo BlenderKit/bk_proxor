@@ -161,9 +161,9 @@ GRADIENT_LOW = 0.35
 GRADIENT_HIGH = 1.0
 # Width of the alpha transition band as a fraction of mesh height.
 GRADIENT_BAND_WIDTH = 0.10
-# Permanent hologram alpha: alpha at top of mesh even when fully revealed (vis_pct=100).
-# Bottom of mesh always has alpha=1.0; top fades to this value.
-GRADIENT_ALPHA_TOP = 0.45
+# Opacity of the whole proxor when fully revealed (vis_pct=100). It has to be the
+# same everywhere; see draw_mesh_batches() for how overlapping parts stay even.
+PROXOR_OPACITY = 0.7
 
 
 def _apply_vertical_gradient(
@@ -172,13 +172,12 @@ def _apply_vertical_gradient(
     """Modulate RGB brightness and alpha by vertical position (Z in Blender space).
 
     Alpha is the product of two independent layers:
-    - **Hologram alpha**: bottom=1.0, top=GRADIENT_ALPHA_TOP, always active.
-      Gives the mesh a ghost/hologram look even when fully revealed.
+    - **Opacity**: PROXOR_OPACITY everywhere, so the object fades as a whole.
     - **Reveal alpha**: smoothstep band that sweeps upward with *vis_pct* (0-100).
       Below the band -> 1 (visible), above the band -> 0 (hidden).
 
     At vis_pct=100 the band is above the mesh so reveal_alpha=1 everywhere,
-    leaving only the hologram gradient visible (top is semi-transparent).
+    leaving only the even opacity.
     At vis_pct=0 the band is below the mesh so the whole mesh is hidden.
     """
     z_min = float(np.min(z_values))
@@ -189,9 +188,7 @@ def _apply_vertical_gradient(
     t = (z_values - z_min) / z_range  # 0=bottom, 1=top
     # RGB brightness gradient (darker at bottom, brighter at top).
     v_mult = GRADIENT_LOW + (GRADIENT_HIGH - GRADIENT_LOW) * t
-    # Layer 1: permanent hologram alpha (1.0 at bottom, GRADIENT_ALPHA_TOP at top).
-    hologram_alpha = 1.0 + (GRADIENT_ALPHA_TOP - 1.0) * t
-    # Layer 2: reveal band sweeps from below mesh (vis_pct=0) to above (vis_pct=100).
+    # Reveal band sweeps from below mesh (vis_pct=0) to above (vis_pct=100).
     half = GRADIENT_BAND_WIDTH * 0.5
     band_center = -half + (vis_pct / 100.0) * (1.0 + GRADIENT_BAND_WIDTH)
     band_low = band_center - half
@@ -201,13 +198,43 @@ def _apply_vertical_gradient(
     reveal_alpha = 1.0 - (
         s * s * (3.0 - 2.0 * s)
     )  # smoothstep, opaque below → transparent above
-    # Final alpha: hologram * reveal.
-    alpha = hologram_alpha * reveal_alpha
     out = colors.copy()
     out[:, :RGB_CHANNELS] *= v_mult[:, np.newaxis]
     np.clip(out[:, :RGB_CHANNELS], 0.0, 1.0, out=out[:, :RGB_CHANNELS])
-    out[:, 3] = alpha
+    out[:, 3] = PROXOR_OPACITY * reveal_alpha
     return out
+
+
+def draw_mesh_batches(mesh: dict) -> None:
+    """Draw prepared mesh batches so that the whole object is evenly transparent.
+
+    The depth is filled first and only the nearest surface gets color after
+    that. Overlapping parts would otherwise blend over each other in triangle
+    order and show up as patches.
+
+    Args:
+        mesh: The ``"mesh"`` entry of the built draw data. Its shader must
+            already have its uniforms set.
+    """
+    batches = [batch for batch in mesh.get("batches") or [] if batch is not None]
+    shader = mesh["shader"]
+    gpu.state.depth_test_set("LESS_EQUAL")
+    gpu.state.depth_mask_set(True)
+    gpu.state.face_culling_set("BACK")
+    try:
+        gpu.state.color_mask_set(*[False] * RGBA_CHANNELS)
+        for batch in batches:
+            batch.draw(shader)
+        gpu.state.color_mask_set(*[True] * RGBA_CHANNELS)
+        gpu.state.blend_set("ALPHA")
+        for batch in batches:
+            batch.draw(shader)
+    finally:
+        gpu.state.color_mask_set(*[True] * RGBA_CHANNELS)
+        gpu.state.face_culling_set("NONE")
+        gpu.state.depth_mask_set(False)
+        gpu.state.depth_test_set("NONE")
+        gpu.state.blend_set("NONE")
 
 
 # -- Shader factories --
@@ -569,6 +596,10 @@ class ProxorLiteDrawBuilder:
             attrs["color"] = colors
 
         indices = np.arange(len(verts), dtype=np.int32).reshape((-1, 3))
+        # Triangles that are not revealed yet must not hide what is behind them.
+        indices = indices[(colors[indices, 3] > 0).any(axis=1)]
+        if not len(indices):
+            return None
         batch = batch_for_shader(shader, "TRIS", attrs, indices=indices)
         return {
             "batches": [batch],
@@ -1022,23 +1053,11 @@ class ProxorLiteDrawHandler:
         mesh = self._draw_data.get("mesh") if self._draw_data else None
         if not mesh:
             return
-        gpu.state.depth_test_set("LESS_EQUAL")
-        gpu.state.depth_mask_set(False)  # transparent frags must not write depth
-        gpu.state.blend_set("ALPHA")
-        gpu.state.face_culling_set("BACK")  # cull back faces to avoid double-blending
-        shader = mesh["shader"]
-        use_blinn = mesh.get("blinn", False)
         lighting = mesh.get("lighting")
         with self._push_matrix():
-            if use_blinn and lighting:
-                self._configure_mesh_lighting(shader, lighting)
-            for batch in mesh.get("batches") or []:
-                if batch is not None:
-                    batch.draw(shader)
-        gpu.state.face_culling_set("NONE")
-        gpu.state.depth_mask_set(False)
-        gpu.state.depth_test_set("NONE")
-        gpu.state.blend_set("NONE")
+            if mesh.get("blinn", False) and lighting:
+                self._configure_mesh_lighting(mesh["shader"], lighting)
+            draw_mesh_batches(mesh)
 
     def _draw_lines(self):
         line = self._draw_data.get("line") if self._draw_data else None
@@ -1164,6 +1183,7 @@ __all__ = [
     "ProxorLiteDrawBuilder",
     "ProxorLiteDrawHandler",
     "default_draw_context",
+    "draw_mesh_batches",
     "ensure_shaders",
     "invalidate_shader_cache",
 ]
