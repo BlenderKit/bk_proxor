@@ -61,6 +61,24 @@ lines = prx_to_line_segments(payload, world_scale=100.0)   # metres -> cm
 verts = prx_to_mesh_triangles(payload, world_scale=100.0)
 ```
 
+## Generating proxors (Blender)
+
+```python
+from bk_proxor import prx_format
+from bk_proxor._blender import generate, simplify
+
+objects = [o for o in scene.objects if o.type in simplify.GEOMETRY_TYPES]
+payload = generate.generate_proxor_multi(objects)
+prx_format.write_prx("asset.prxc", payload, compress=True, include_lines=False,
+                     include_points=False, include_colors=False)
+```
+
+The generator reads what the objects show in the viewport (including curves
+and instances, but not hidden objects) and simplifies it to about 3000
+triangles. Trees and other foliage become leaf cards and branch ribbons
+(about 6000 triangles). If too much of the outline is lost, it also tries a
+voxel reconstruction and keeps the closer result.
+
 ## Development
 
 ```bash
